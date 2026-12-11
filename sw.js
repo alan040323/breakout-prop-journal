@@ -1,4 +1,4 @@
-const CACHE_NAME = 'breakout-prop-journal-v2';
+const CACHE_NAME = 'breakout-prop-journal-v3';
 const ASSETS = [
   './',
   './index.html',

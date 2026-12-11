@@ -1,4 +1,4 @@
-const CACHE_NAME = 'breakout-prop-journal-v1';
+const CACHE_NAME = 'breakout-prop-journal-v2';
 const ASSETS = [
   './',
   './index.html',
@@ -23,6 +23,23 @@ self.addEventListener('activate', (event) => {
 
 self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET') return;
+  const isDoc = event.request.mode === 'navigate' || event.request.destination === 'document';
+  if (isDoc) {
+    // Network-first for HTML so updates on GitHub Pages appear immediately
+    event.respondWith(
+      fetch(event.request)
+        .then((res) => {
+          if (res && res.status === 200 && res.type === 'basic') {
+            const copy = res.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy));
+          }
+          return res;
+        })
+        .catch(() => caches.match(event.request) || caches.match('./index.html'))
+    );
+    return;
+  }
+
   event.respondWith(
     caches.match(event.request).then((cached) => {
       const networkFetch = fetch(event.request)

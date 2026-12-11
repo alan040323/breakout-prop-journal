@@ -1017,9 +1017,16 @@
       /* =========================================================
          1. Strict Constants, Enumerations & Default Account
       ========================================================= */
-      const STORAGE_KEY = 'breakout_prop_journal_v1';
+      const STORAGE_PREFIX = 'breakout_prop_journal_v1_';
+      const STORAGE_KEYS = {
+        accounts: STORAGE_PREFIX + 'accounts',
+        trades: STORAGE_PREFIX + 'trades',
+        activeAccount: STORAGE_PREFIX + 'active_account',
+        meta: STORAGE_PREFIX + 'meta'
+      };
+      const LEGACY_BREAKOUT_SINGLE_KEY = 'breakout_prop_journal_v1';
 
-      // Strictly fixed domain enumerations
+      // Strictly fixed Breakout-only domain enumerations (CBR categories permanently removed)
       const MARKET_CONDITIONS = ['Ranging', 'Trending', 'Over Trend'];
       const SETUP_TYPES = ['Protrend', 'Countertrend'];
       const ENTRY_MODELS = ['Model 1', 'Model 2'];
@@ -1033,6 +1040,15 @@
         { key: '30-39', label: '30–39', min: 30, max: 39 },
         { key: '40-49', label: '40–49', min: 40, max: 49 },
         { key: '50-59', label: '50–59', min: 50, max: 59 }
+      ];
+
+      // Explicit legacy CBR category blocklist for automatic ignore & purge
+      const LEGACY_CBR_CONDITIONS = new Set(['normal trend']);
+      const LEGACY_CBR_SETUPS = new Set([
+        'continuation', 'reversal', 'range', 'htf c ltf r', 'htf c/ltf r', 'htf c - ltf r', 'cbr'
+      ]);
+      const LEGACY_CBR_KEY_PATTERNS = [
+        /^cbr/i, /_cbr/i, /cbr_/i, /cbr-journal/i
       ];
 
       const DEFAULT_ACCOUNT = {
@@ -1091,7 +1107,7 @@
       }
 
       /* =========================================================
-         3. Trade & Account Normalization (Legacy JSON Compatible)
+         3. Trade & Account Normalization + Strict CBR Guard
       ========================================================= */
       function normalizeAccount(a) {
         if (!a || typeof a !== 'object' || !a.name) return null;
@@ -1117,13 +1133,32 @@
         return hit || fallback;
       }
 
+      function isLegacyCBRTrade(raw) {
+        if (!raw || typeof raw !== 'object') return true;
+        const mc = String(raw.marketCondition ?? '').trim().toLowerCase();
+        const st = String(raw.setupType ?? '').trim().toLowerCase();
+        if (LEGACY_CBR_CONDITIONS.has(mc) || LEGACY_CBR_SETUPS.has(st)) return true;
+        if (!MARKET_CONDITIONS.some(x => x.toLowerCase() === mc)) return true;
+        if (!SETUP_TYPES.some(x => x.toLowerCase() === st)) return true;
+        const strat = String(raw.strategy || raw.system || raw.journalType || '').trim().toLowerCase();
+        if (strat.includes('cbr')) return true;
+        return false;
+      }
+
       function normalizeTrade(raw, fallbackAccountId) {
         if (!raw || typeof raw !== 'object') return null;
+        // Strictly ignore/reject any legacy CBR or non-Breakout classified trade
+        if (isLegacyCBRTrade(raw)) return null;
+
         const date = normalizeDateInput(raw.date);
         const instrument = String(raw.instrument || raw.symbol || '').trim().toUpperCase();
         if (!date || !instrument) return null;
 
-        // Result normalization (legacy compatible)
+        const marketCondition = normalizeEnum(raw.marketCondition, MARKET_CONDITIONS, null);
+        const setupType = normalizeEnum(raw.setupType, SETUP_TYPES, null);
+        if (!marketCondition || !setupType) return null;
+
+        // Result normalization
         let result = normalizeEnum(raw.result || raw.tradeResult, TRADE_RESULTS, null);
         if (!result) {
           const rStr = String(raw.result || '').toLowerCase();
@@ -1131,7 +1166,7 @@
           else if (rStr.includes('win')) result = 'Win';
           else if (rStr.includes('loss')) result = 'Loss';
           else if (rStr.includes('be') || rStr.includes('break')) result = 'BE';
-          else result = 'Win';
+          else return null;
         }
 
         // Actual RR & conditional observation fields
@@ -1152,7 +1187,7 @@
             highestRRReached = actualRR;
           }
           const pb = raw.pullback50BeforeTP !== undefined ? raw.pullback50BeforeTP : raw.pullback50;
-          pullback50BeforeTP = (pb === 'Yes' || pb === true || String(pb).toLowerCase() === 'yes') ? 'Yes' : (pb === 'No' || pb === false || String(pb).toLowerCase() === 'no') ? 'No' : 'No';
+          pullback50BeforeTP = (pb === 'Yes' || pb === true || String(pb).toLowerCase() === 'yes') ? 'Yes' : 'No';
         } else if (result === 'Loss') {
           actualRR = -1;
           const hLoss = raw.highestRRBeforeLoss !== undefined ? raw.highestRRBeforeLoss : raw.highestRRReachedBeforeLoss;
@@ -1182,8 +1217,8 @@
           instrument,
           structureBreakTime: normalizeTimeInput(raw.structureBreakTime || raw.msbTime || ''),
           entryTime: normalizeTimeInput(raw.entryTime || ''),
-          marketCondition: normalizeEnum(raw.marketCondition, MARKET_CONDITIONS, 'Ranging'),
-          setupType: normalizeEnum(raw.setupType, SETUP_TYPES, 'Protrend'),
+          marketCondition,
+          setupType,
           entryModel: normalizeEnum(raw.entryModel, ENTRY_MODELS, 'Model 1'),
           result,
           actualRR: Math.round(actualRR * 1000) / 1000,
@@ -1199,50 +1234,135 @@
       }
 
       /* =========================================================
-         4. Safe Persistent Storage Layer
+         4. Isolated Persistent Storage Layer (Prefixed Keys + CBR Purge)
       ========================================================= */
-      function readStorage() {
+      function purgeLegacyCBRStorageKeys() {
         try {
-          const raw = window.localStorage.getItem(STORAGE_KEY);
-          if (!raw) {
-            return {
-              version: 1,
-              accounts: [{ ...DEFAULT_ACCOUNT }],
-              activeAccountId: DEFAULT_ACCOUNT.id,
-              trades: []
-            };
+          const keysToRemove = [];
+          for (let i = 0; i < window.localStorage.length; i++) {
+            const k = window.localStorage.key(i);
+            if (!k || k.startsWith(STORAGE_PREFIX)) continue;
+            if (LEGACY_CBR_KEY_PATTERNS.some(re => re.test(k))) {
+              keysToRemove.push(k);
+              continue;
+            }
+            // Also detect residual unprefixed generic journal keys containing CBR sample categories
+            if (/^(trades|accounts|trading_journal|prop_journal|journal_trades|journal_accounts)/i.test(k)) {
+              const val = window.localStorage.getItem(k) || '';
+              if (/Normal Trend|HTF C LTF R|Continuation|Reversal|\bCBR\b/i.test(val)) {
+                keysToRemove.push(k);
+              }
+            }
           }
-          const parsed = JSON.parse(raw);
-          let accounts = Array.isArray(parsed.accounts) ? parsed.accounts.map(normalizeAccount).filter(Boolean) : [];
-          if (accounts.length === 0) accounts = [{ ...DEFAULT_ACCOUNT }];
-          const activeAccountId = accounts.some(a => a.id === parsed.activeAccountId) ? parsed.activeAccountId : accounts[0].id;
-          const validAccountIds = new Set(accounts.map(a => a.id));
-          const trades = Array.isArray(parsed.trades)
-            ? parsed.trades.map(t => normalizeTrade(t, activeAccountId)).filter(Boolean).map(t => validAccountIds.has(t.accountId) ? t : { ...t, accountId: activeAccountId })
-            : [];
-          return { version: 1, accounts, activeAccountId, trades };
+          keysToRemove.forEach(k => window.localStorage.removeItem(k));
         } catch (err) {
-          storageAvailable = false;
-          if (memoryFallback) return memoryFallback;
-          return { version: 1, accounts: [{ ...DEFAULT_ACCOUNT }], activeAccountId: DEFAULT_ACCOUNT.id, trades: [] };
+          // Safe no-op if storage enumeration is restricted
         }
       }
 
-      function writeStorage() {
-        const payload = {
+      function createFreshDefaultState() {
+        return {
           version: 1,
-          updatedAt: new Date().toISOString(),
-          accounts: state.accounts,
-          activeAccountId: state.activeAccountId,
-          trades: state.trades
+          accounts: [{ ...DEFAULT_ACCOUNT }],
+          activeAccountId: DEFAULT_ACCOUNT.id,
+          trades: []
         };
-        memoryFallback = payload;
+      }
+
+      function persistDataObject(data) {
+        memoryFallback = data;
         try {
-          window.localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+          window.localStorage.setItem(STORAGE_KEYS.accounts, JSON.stringify(data.accounts));
+          window.localStorage.setItem(STORAGE_KEYS.trades, JSON.stringify(data.trades));
+          window.localStorage.setItem(STORAGE_KEYS.activeAccount, data.activeAccountId);
+          window.localStorage.setItem(STORAGE_KEYS.meta, JSON.stringify({
+            app: 'Breakout & Prop Journal',
+            version: 1,
+            updatedAt: new Date().toISOString()
+          }));
           storageAvailable = true;
         } catch (err) {
           storageAvailable = false;
         }
+      }
+
+      function readStorage() {
+        try {
+          // 1. Auto-ignore & clear any residual CBR keys/sample caches
+          purgeLegacyCBRStorageKeys();
+
+          const rawAccounts = window.localStorage.getItem(STORAGE_KEYS.accounts);
+          const rawTrades = window.localStorage.getItem(STORAGE_KEYS.trades);
+          const rawActive = window.localStorage.getItem(STORAGE_KEYS.activeAccount);
+
+          // 2. One-time clean migration from previous single key `breakout_prop_journal_v1` (purging any CBR trades)
+          if (rawAccounts === null && rawTrades === null) {
+            const legacyCombined = window.localStorage.getItem(LEGACY_BREAKOUT_SINGLE_KEY);
+            if (legacyCombined) {
+              try {
+                const parsed = JSON.parse(legacyCombined);
+                let accounts = Array.isArray(parsed.accounts) ? parsed.accounts.map(normalizeAccount).filter(Boolean) : [];
+                if (accounts.length === 0) accounts = [{ ...DEFAULT_ACCOUNT }];
+                const activeAccountId = accounts.some(a => a.id === parsed.activeAccountId) ? parsed.activeAccountId : accounts[0].id;
+                const validIds = new Set(accounts.map(a => a.id));
+                const trades = Array.isArray(parsed.trades)
+                  ? parsed.trades.map(t => normalizeTrade(t, activeAccountId)).filter(Boolean).map(t => validIds.has(t.accountId) ? t : { ...t, accountId: activeAccountId })
+                  : [];
+                const migrated = { version: 1, accounts, activeAccountId, trades };
+                persistDataObject(migrated);
+                window.localStorage.removeItem(LEGACY_BREAKOUT_SINGLE_KEY);
+                return migrated;
+              } catch (_) {
+                window.localStorage.removeItem(LEGACY_BREAKOUT_SINGLE_KEY);
+              }
+            }
+            // Brand new clean state: strictly 1 blank 25K Lucid Flex (USD) account, 0 trades
+            const fresh = createFreshDefaultState();
+            persistDataObject(fresh);
+            return fresh;
+          }
+
+          let accounts = [];
+          try {
+            const parsedA = rawAccounts ? JSON.parse(rawAccounts) : [];
+            if (Array.isArray(parsedA)) accounts = parsedA.map(normalizeAccount).filter(Boolean);
+          } catch (_) { accounts = []; }
+          if (accounts.length === 0) accounts = [{ ...DEFAULT_ACCOUNT }];
+
+          const activeAccountId = accounts.some(a => a.id === rawActive) ? rawActive : accounts[0].id;
+          const validIds = new Set(accounts.map(a => a.id));
+
+          let rawTradeList = [];
+          try {
+            const parsedT = rawTrades ? JSON.parse(rawTrades) : [];
+            if (Array.isArray(parsedT)) rawTradeList = parsedT;
+          } catch (_) { rawTradeList = []; }
+
+          const trades = rawTradeList
+            .map(t => normalizeTrade(t, activeAccountId))
+            .filter(Boolean)
+            .map(t => validIds.has(t.accountId) ? t : { ...t, accountId: activeAccountId });
+
+          const cleaned = { version: 1, accounts, activeAccountId, trades };
+          // If any contaminated/CBR entries were dropped during load, write back clean state immediately
+          if (trades.length !== rawTradeList.length) {
+            persistDataObject(cleaned);
+          }
+          return cleaned;
+        } catch (err) {
+          storageAvailable = false;
+          if (memoryFallback) return memoryFallback;
+          return createFreshDefaultState();
+        }
+      }
+
+      function writeStorage() {
+        persistDataObject({
+          version: 1,
+          accounts: state.accounts,
+          activeAccountId: state.activeAccountId,
+          trades: state.trades
+        });
         updateSidebarMeta();
       }
 
@@ -3562,8 +3682,17 @@
         }
 
         const fallbackAcctId = incomingAccounts.length > 0 ? incomingAccounts[0].id : state.activeAccountId;
-        const validTrades = rawTrades.map(t => normalizeTrade(t, fallbackAcctId)).filter(Boolean);
-        return { incomingAccounts, validTrades };
+        let skippedCbrCount = 0;
+        const validTrades = [];
+        for (const t of rawTrades) {
+          if (isLegacyCBRTrade(t)) {
+            skippedCbrCount++;
+            continue;
+          }
+          const norm = normalizeTrade(t, fallbackAcctId);
+          if (norm) validTrades.push(norm);
+        }
+        return { incomingAccounts, validTrades, skippedCbrCount };
       }
 
       function openImportJsonModal() {
@@ -3572,7 +3701,7 @@
           title: 'Import JSON Backup',
           wide: true,
           bodyHtml: `
-            <p style="margin:0 0 12px;font-size:13px;color:var(--text-muted);">Compatible with Breakout &amp; Prop Journal backups and legacy trade JSON exports. Restoring will never fabricate missing P&amp;L or historical data.</p>
+            <p style="margin:0 0 12px;font-size:13px;color:var(--text-muted);">Compatible with Breakout &amp; Prop Journal backups. Legacy CBR trades (e.g., Normal Trend / Continuation / Reversal / Range / HTF C LTF R) are automatically excluded.</p>
             <input type="file" id="impFileInput" accept=".json,application/json" style="display:none;" />
             <div class="dropzone" id="impDropzone">
               <div style="font-weight:600;color:var(--text-primary);margin-bottom:4px;">Click to select a JSON file, or drag &amp; drop here</div>
@@ -3596,7 +3725,8 @@
               previewArea.innerHTML = `
                 <div style="padding:14px;border-radius:10px;background:var(--bg-subtle);border:1px solid var(--accent-border);">
                   <div style="font-weight:700;color:var(--text-primary);margin-bottom:4px;">Parsed: ${escapeHtml(file.name)}</div>
-                  <div class="num" style="font-size:12.5px;color:var(--text-muted);margin-bottom:12px;">Found <strong>${parsedBackup.incomingAccounts.length}</strong> account(s) and <strong>${parsedBackup.validTrades.length}</strong> valid trade(s).</div>
+                  <div class="num" style="font-size:12.5px;color:var(--text-muted);margin-bottom:${parsedBackup.skippedCbrCount ? '6px' : '12px'};">Found <strong>${parsedBackup.incomingAccounts.length}</strong> account(s) and <strong>${parsedBackup.validTrades.length}</strong> valid Breakout trade(s).</div>
+                  ${parsedBackup.skippedCbrCount ? `<div class="num" style="font-size:12px;color:#C2410C;margin-bottom:12px;">Automatically skipped <strong>${parsedBackup.skippedCbrCount}</strong> incompatible legacy CBR trade(s).</div>` : ''}
                   <div style="display:flex;gap:8px;flex-wrap:wrap;">
                     <button type="button" class="btn btn-primary btn-sm" id="impMergeBtn">Merge Backup (Keep Existing)</button>
                     <button type="button" class="btn btn-danger-soft btn-sm" id="impReplaceBtn">Replace All Data</button>
